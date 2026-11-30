@@ -11,6 +11,11 @@ class Point3D(BaseModel):
     z: float
 
 
+class PixelCoordInput(BaseModel):
+    u: int
+    v: int
+
+
 class PixelCoord(BaseModel):
     u: int
     v: int
@@ -78,3 +83,49 @@ class CameraStreamStatus(BaseModel):
     latest_filename: str | None
     sequence: int | None
     last_frame_at: str | None
+
+
+class CameraSettings(BaseModel):
+    device_ip: str | None
+    locked: bool
+
+
+class CameraSettingsUpdate(BaseModel):
+    device_ip: str
+
+
+class PlaneEquation(BaseModel):
+    a: float
+    b: float
+    c: float
+    d: float
+
+
+class PlaneCalibrationStatus(BaseModel):
+    calibrated: bool
+    equation: PlaneEquation | None
+    points: list[Point3D]
+
+
+class PlaneCalibrationRequest(BaseModel):
+    pixels: list[PixelCoordInput]
+
+
+class FingertipPoint(BaseModel):
+    hand: Literal["Left", "Right"]
+    name: str
+    pixel: PixelCoord
+    point: Point3D | None
+    height: float | None
+
+
+class FingertipFrame(BaseModel):
+    filename: str
+    width: int
+    height: int
+    scale_applied: float
+    rgb_image_b64: str
+    debug_image_b64: str
+    point_cloud: PointCloudPayload
+    fingertips: list[FingertipPoint]
+    plane: PlaneCalibrationStatus

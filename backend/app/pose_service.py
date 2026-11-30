@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 
 import cv2
 import mediapipe as mp
 import numpy as np
 
-from .models import HandResult, JointPoint, Landmark3D, Metrics, PixelCoord, Point3D, SkeletonSegment
+from .models import FingertipPoint, HandResult, JointPoint, Landmark3D, Metrics, PixelCoord, Point3D, SkeletonSegment
 from .pcd_service import valid_sensor_points
 
 
@@ -24,6 +25,7 @@ POSE_CONNECTIONS = [
 HAND_CONNECTIONS = list(mp.solutions.hands.HAND_CONNECTIONS)
 HAND_LANDMARK_NAMES = [name for name in mp.solutions.hands.HandLandmark.__members__.keys()]
 POSE_LANDMARK_NAMES = [name for name in mp.solutions.pose.PoseLandmark.__members__.keys()]
+FINGERTIP_NAMES = {"THUMB_TIP", "INDEX_FINGER_TIP", "MIDDLE_FINGER_TIP", "RING_FINGER_TIP", "PINKY_TIP"}
 
 
 @dataclass
@@ -55,29 +57,113 @@ class XYLowPassFilter:
         return Point3D(x=float(filtered_x), y=float(filtered_y), z=point.z)
 
 
+class MedianMovingAverageFilter:
+    def __init__(self, median_window: int = 3, average_window: int = 8) -> None:
+        self._median_window = median_window
+        self._average_window = average_window
+        self._median_values: deque[float] = deque(maxlen=median_window)
+        self._average_values: deque[float] = deque(maxlen=average_window)
+
+    def apply(self, value: float | None) -> float | None:
+        if value is None:
+            return None
+
+        self._median_values.append(value)
+        if len(self._median_values) < self._median_window:
+            return None
+
+        median_value = float(np.median(np.array(self._median_values, dtype=np.float32)))
+        self._average_values.append(median_value)
+        if len(self._average_values) < self._average_window:
+            return None
+
+        return float(np.mean(np.array(self._average_values, dtype=np.float32)))
+
+
 class PoseEstimator:
     def __init__(self, filter_alpha: float = 0.35) -> None:
-        self._pose = mp.solutions.pose.Pose(
-            static_image_mode=True,
-            model_complexity=2,
-            enable_segmentation=False,
-            smooth_landmarks=False,
-            min_detection_confidence=0.35,
-        )
-        self._hands = mp.solutions.hands.Hands(
-            static_image_mode=True,
-            max_num_hands=2,
-            min_detection_confidence=0.5,
-        )
+        self._pose = None
+        self._hands = None
         self._filter_alpha = filter_alpha
         self._filters: dict[str, XYLowPassFilter] = {}
+        self._fingertip_height_filters: dict[str, MedianMovingAverageFilter] = {}
+
+    @property
+    def pose(self):
+        if self._pose is None:
+            self._pose = mp.solutions.pose.Pose(
+                static_image_mode=True,
+                model_complexity=2,
+                enable_segmentation=False,
+                smooth_landmarks=False,
+                min_detection_confidence=0.35,
+            )
+        return self._pose
+
+    @property
+    def hands(self):
+        if self._hands is None:
+            self._hands = mp.solutions.hands.Hands(
+                static_image_mode=True,
+                max_num_hands=2,
+                min_detection_confidence=0.5,
+            )
+        return self._hands
 
     def reset_filter(self, session_id: str = "default") -> None:
         self._filters.pop(session_id, None)
+        if session_id == "fingertips":
+            self._fingertip_height_filters.clear()
+
+    def close(self) -> None:
+        for instance_name in ("_pose", "_hands"):
+            instance = getattr(self, instance_name)
+            if instance is None:
+                continue
+            try:
+                instance.close()
+            finally:
+                setattr(self, instance_name, None)
+        self._filters.clear()
+        self._fingertip_height_filters.clear()
+
+    def detect_fingertips(self, rgb_image: np.ndarray, xyz_map: np.ndarray, height_for_point) -> list[FingertipPoint]:
+        hand_result = self.hands.process(rgb_image)
+        if not hand_result.multi_hand_landmarks or not hand_result.multi_handedness:
+            return []
+
+        image_height, image_width = xyz_map.shape[:2]
+        fingertips: list[FingertipPoint] = []
+        for hand_landmarks, handedness in zip(hand_result.multi_hand_landmarks, hand_result.multi_handedness):
+            hand_label = handedness.classification[0].label
+            normalized_label = "Left" if hand_label.lower() == "left" else "Right"
+            for index, landmark in enumerate(hand_landmarks.landmark):
+                name = HAND_LANDMARK_NAMES[index]
+                if name not in FINGERTIP_NAMES:
+                    continue
+                pixel = normalized_to_pixel(landmark.x, landmark.y, image_width, image_height)
+                point = lookup_world_point(xyz_map, pixel.u, pixel.v)
+                filtered_height = self._filter_fingertip_height(
+                    f"{normalized_label}:{name}",
+                    height_for_point(point),
+                )
+                fingertips.append(
+                    FingertipPoint(
+                        hand=normalized_label,
+                        name=name,
+                        pixel=pixel,
+                        point=point,
+                        height=filtered_height,
+                    )
+                )
+        return fingertips
+
+    def _filter_fingertip_height(self, key: str, height: float | None) -> float | None:
+        return self._fingertip_height_filters.setdefault(key, MedianMovingAverageFilter()).apply(height)
 
     def detect(self, rgb_image: np.ndarray, xyz_map: np.ndarray, session_id: str = "default") -> DetectionBundle:
         pose_result = self._run_pose_with_fallback(rgb_image)
-        hand_result = self._hands.process(rgb_image)
+        hand_result = self.hands.process(rgb_image)
         xy_filter = self._filters.setdefault(session_id, XYLowPassFilter(alpha=self._filter_alpha))
 
         pose_landmarks = self._build_pose_landmarks(pose_result.pose_landmarks, xyz_map, xy_filter)
@@ -95,12 +181,12 @@ class PoseEstimator:
         )
 
     def _run_pose_with_fallback(self, rgb_image: np.ndarray):
-        pose_result = self._pose.process(rgb_image)
+        pose_result = self.pose.process(rgb_image)
         if self._pose_result_is_usable(pose_result):
             return pose_result
 
         enhanced_rgb = enhance_pose_input(rgb_image)
-        enhanced_result = self._pose.process(enhanced_rgb)
+        enhanced_result = self.pose.process(enhanced_rgb)
         return enhanced_result if self._pose_result_is_usable(enhanced_result) else pose_result
 
     def _pose_result_is_usable(self, pose_result) -> bool:
@@ -351,6 +437,28 @@ def render_debug_overlay(
         color = (20, 220, 180) if hand.label == "Left" else (255, 160, 60)
         draw_landmarks(overlay, hand.landmarks, color, draw_labels=False)
 
+    return cv2.cvtColor(overlay, cv2.COLOR_BGR2RGB)
+
+
+def render_fingertip_overlay(rgb_image: np.ndarray, fingertips: list[FingertipPoint]) -> np.ndarray:
+    overlay = cv2.cvtColor(rgb_image.copy(), cv2.COLOR_RGB2BGR)
+    for fingertip in fingertips:
+        color = (20, 220, 180) if fingertip.hand == "Left" else (255, 160, 60)
+        u = fingertip.pixel.u
+        v = fingertip.pixel.v
+        cv2.circle(overlay, (u, v), 7, color, -1, lineType=cv2.LINE_AA)
+        cv2.circle(overlay, (u, v), 11, (255, 255, 255), 2, lineType=cv2.LINE_AA)
+        label = f"{fingertip.hand[0]} {fingertip.name.replace('_FINGER', '').replace('_TIP', '')}"
+        cv2.putText(
+            overlay,
+            label,
+            (u + 10, max(v - 10, 14)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.42,
+            color,
+            1,
+            cv2.LINE_AA,
+        )
     return cv2.cvtColor(overlay, cv2.COLOR_BGR2RGB)
 
 

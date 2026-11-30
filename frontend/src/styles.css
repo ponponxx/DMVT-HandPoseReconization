@@ -147,7 +147,8 @@ h1 {
   cursor: wait;
 }
 
-.control-panel select {
+.control-panel select,
+.control-panel input[type="text"] {
   position: relative;
   z-index: 7;
   border: 1px solid var(--border);
@@ -155,6 +156,27 @@ h1 {
   padding: 12px 14px;
   color: var(--text);
   background: rgba(15, 23, 42, 0.72);
+}
+
+.inline-control {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 8px;
+}
+
+.inline-control button {
+  border: 1px solid rgba(20, 184, 166, 0.45);
+  border-radius: 14px;
+  padding: 0 14px;
+  color: var(--text);
+  background: rgba(20, 184, 166, 0.18);
+  cursor: pointer;
+}
+
+.inline-control input:disabled,
+.inline-control button:disabled {
+  opacity: 0.58;
+  cursor: not-allowed;
 }
 
 .control-hint {
@@ -167,6 +189,114 @@ h1 {
   grid-template-columns: repeat(4, 1fr);
   gap: 16px;
   margin: 18px 0;
+}
+
+.tab-bar {
+  display: flex;
+  gap: 10px;
+  margin: 18px 0 0;
+}
+
+.tab-bar button,
+.calibration-actions button {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 14px;
+  color: var(--text);
+  background: rgba(15, 23, 42, 0.72);
+  cursor: pointer;
+}
+
+.tab-bar button.active,
+.calibration-actions button:not(:disabled):hover {
+  border-color: rgba(20, 184, 166, 0.55);
+  background: rgba(20, 184, 166, 0.2);
+}
+
+.tab-bar button:disabled,
+.calibration-actions button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.index-d-panel {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(260px, 1fr));
+  gap: 14px;
+  width: min(820px, 100%);
+}
+
+.index-d-card {
+  display: grid;
+  align-content: center;
+  gap: 14px;
+  padding: 18px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: rgba(12, 28, 48, 0.78);
+}
+
+.index-d-card span {
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.index-d-card > strong {
+  color: #67e8f9;
+  font-family: "IBM Plex Mono", monospace;
+  font-size: clamp(2.4rem, 4vw, 4.4rem);
+  line-height: 0.95;
+}
+
+.index-d-card > strong.alert {
+  color: #ef4444;
+}
+
+.threshold-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.threshold-grid label {
+  display: grid;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 0.72rem;
+}
+
+.threshold-grid input {
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 8px;
+  color: var(--text);
+  background: rgba(2, 6, 23, 0.72);
+  font-size: 0.82rem;
+}
+
+.fingertip-stage {
+  display: grid;
+  align-content: start;
+  gap: 18px;
+  height: 100%;
+  padding: 28px;
+}
+
+.fingertip-stage > div:first-child {
+  display: grid;
+  gap: 8px;
+}
+
+.fingertip-stage span,
+.fingertip-stage em,
+.equation-text,
+.point-table {
+  color: var(--muted);
+}
+
+.fingertip-stage strong {
+  font-size: 1.4rem;
 }
 
 .metric-card {
@@ -198,12 +328,28 @@ h1 {
 
 .viewer-layout {
   display: grid;
-  grid-template-columns: 1.7fr 0.9fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 18px;
+  margin-top: 18px;
+}
+
+.calibration-layout {
+  display: grid;
+  grid-template-columns: 1.5fr 0.7fr;
+  gap: 18px;
+  margin-top: 18px;
+}
+
+.viewer-d-panel {
+  grid-column: 1 / -1;
+  display: flex;
+  justify-content: center;
+  padding: 0 16px 8px;
 }
 
 .canvas-panel,
-.preview-panel {
+.preview-panel,
+.calibration-panel {
   position: relative;
   min-height: 660px;
   border-radius: 28px;
@@ -212,6 +358,90 @@ h1 {
 
 .preview-panel {
   padding: 18px;
+}
+
+.joint-preview-panel {
+  display: grid;
+  grid-template-rows: auto 1fr;
+}
+
+.calibration-panel {
+  padding: 18px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+}
+
+.calibration-image-wrap {
+  position: relative;
+  aspect-ratio: 4 / 3;
+  border-radius: 18px;
+  overflow: hidden;
+  background: rgba(2, 6, 23, 0.85);
+}
+
+.calibration-image-wrap img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+  cursor: crosshair;
+}
+
+.calibration-point {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  color: #02111f;
+  background: #67e8f9;
+  border: 2px solid #e5eefb;
+  font-family: "IBM Plex Mono", monospace;
+  font-size: 0.8rem;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+
+.calibration-side {
+  display: grid;
+  align-content: start;
+  gap: 16px;
+}
+
+.calibration-actions,
+.point-table {
+  display: grid;
+  gap: 10px;
+}
+
+.equation-text {
+  overflow-wrap: anywhere;
+  font-family: "IBM Plex Mono", monospace;
+  line-height: 1.5;
+}
+
+.tip-list {
+  display: grid;
+  align-content: start;
+  gap: 10px;
+  padding: 4px 0;
+}
+
+.tip-list div {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.tip-list span {
+  color: var(--muted);
+}
+
+.tip-list strong {
+  font-family: "IBM Plex Mono", monospace;
 }
 
 .preview-stack {
@@ -230,6 +460,7 @@ h1 {
 .empty-preview {
   width: 100%;
   height: 100%;
+  min-height: 0;
   object-fit: contain;
   border-radius: 18px;
   background: rgba(2, 6, 23, 0.85);
@@ -290,6 +521,7 @@ h1 {
 @media (max-width: 1080px) {
   .hero-panel,
   .viewer-layout,
+  .calibration-layout,
   .metrics-grid {
     grid-template-columns: 1fr;
   }
@@ -297,5 +529,13 @@ h1 {
   .canvas-panel,
   .preview-panel {
     min-height: 440px;
+  }
+
+  .viewer-d-panel {
+    padding: 0;
+  }
+
+  .index-d-panel {
+    grid-template-columns: 1fr;
   }
 }

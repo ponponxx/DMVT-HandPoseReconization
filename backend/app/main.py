@@ -2,16 +2,31 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from time import sleep
 from time import perf_counter
 
+import numpy as np
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 
 from .camera_service import CameraCaptureService
 from .camera_stream_service import CameraStreamService
-from .models import CameraStreamStatus, PointCloudPayload, ProcessedFrame
+from .models import (
+    CameraSettings,
+    CameraSettingsUpdate,
+    CameraStreamStatus,
+    FingertipFrame,
+    PixelCoordInput,
+    PlaneCalibrationRequest,
+    PlaneCalibrationStatus,
+    Point3D,
+    PointCloudPayload,
+    ProcessedFrame,
+)
 from .pcd_service import OrganizedCloud, encode_rgb_image, list_pcd_files, load_organized_cloud, sample_point_cloud
-from .pose_service import PoseEstimator, render_debug_overlay
+from .pcd_service import valid_sensor_points
+from .plane_service import PlaneCalibrationService
+from .pose_service import PoseEstimator, render_debug_overlay, render_fingertip_overlay
 from .settings import settings
 
 
@@ -36,11 +51,114 @@ app.add_middleware(
 pose_estimator = PoseEstimator()
 camera_capture_service = CameraCaptureService(DATA_DIR)
 camera_stream_service = CameraStreamService(settings)
+plane_calibration_service = PlaneCalibrationService(ROOT_DIR / ".camera_stream" / "plane_calibration.json")
+
+
+@app.on_event("shutdown")
+def shutdown_services() -> None:
+    camera_stream_service.stop()
+    pose_estimator.close()
 
 
 @app.get("/api/health")
 def healthcheck() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/api/camera/settings", response_model=CameraSettings)
+def get_camera_settings() -> CameraSettings:
+    status = camera_stream_service.status()
+    return CameraSettings(device_ip=settings.dmv_device_ip, locked=bool(status["running"]))
+
+
+@app.put("/api/camera/settings", response_model=CameraSettings)
+def update_camera_settings(update: CameraSettingsUpdate) -> CameraSettings:
+    status = camera_stream_service.status()
+    if status["running"]:
+        raise HTTPException(status_code=409, detail="Camera settings are locked while streaming is active.")
+
+    try:
+        settings.update_device_ip(update.device_ip)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Device IP must be a valid IPv4 address.") from exc
+
+    return CameraSettings(device_ip=settings.dmv_device_ip, locked=False)
+
+
+@app.get("/api/plane", response_model=PlaneCalibrationStatus)
+def get_plane_calibration() -> PlaneCalibrationStatus:
+    return plane_calibration_service.status()
+
+
+@app.delete("/api/plane", response_model=PlaneCalibrationStatus)
+def clear_plane_calibration() -> PlaneCalibrationStatus:
+    return plane_calibration_service.clear()
+
+
+@app.post("/api/plane/calibrate", response_model=PlaneCalibrationStatus)
+def calibrate_plane(request: PlaneCalibrationRequest) -> PlaneCalibrationStatus:
+    if len(request.pixels) != 4:
+        raise HTTPException(status_code=400, detail="Select exactly four calibration points.")
+    status = camera_stream_service.status()
+    if not status["running"]:
+        raise HTTPException(status_code=409, detail="Start camera streaming before calibrating the plane.")
+
+    try:
+        points = [_average_pixel_point(pixel) for pixel in request.pixels]
+        return plane_calibration_service.set_from_points(points)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _average_pixel_point(pixel: PixelCoordInput) -> Point3D:
+    samples: list[Point3D] = []
+    seen_sequences: set[int] = set()
+    deadline = perf_counter() + 5.0
+
+    while len(samples) < 9 and perf_counter() < deadline:
+        snapshot = camera_stream_service.acquire_latest()
+        if snapshot is None:
+            sleep(0.04)
+            continue
+        try:
+            if snapshot.sequence in seen_sequences:
+                sleep(0.04)
+                continue
+            seen_sequences.add(snapshot.sequence)
+            if pixel.u < 0 or pixel.v < 0 or pixel.u >= snapshot.cloud.width or pixel.v >= snapshot.cloud.height:
+                raise ValueError("Calibration point is outside the image.")
+            point = _average_pixel_patch_point(snapshot.cloud.xyz_map, pixel.u, pixel.v)
+            if point is not None:
+                samples.append(point)
+        finally:
+            camera_stream_service.release_snapshot(snapshot)
+        sleep(0.04)
+
+    if len(samples) < 3:
+        raise ValueError(f"Calibration point ({pixel.u}, {pixel.v}) does not have enough valid depth samples.")
+
+    samples_by_z = sorted(samples, key=lambda point: point.z)
+    trimmed = samples_by_z[1:-1] if len(samples_by_z) >= 5 else samples_by_z
+    x = sum(point.x for point in trimmed) / len(trimmed)
+    y = sum(point.y for point in trimmed) / len(trimmed)
+    z = sum(point.z for point in trimmed) / len(trimmed)
+    return Point3D(x=float(x), y=float(y), z=float(z))
+
+
+def _average_pixel_patch_point(xyz_map, u: int, v: int, radius: int = 2) -> Point3D | None:
+    height, width = xyz_map.shape[:2]
+    u_min = max(0, u - radius)
+    u_max = min(width, u + radius + 1)
+    v_min = max(0, v - radius)
+    v_max = min(height, v + radius + 1)
+
+    patch = xyz_map[v_min:v_max, u_min:u_max].reshape(-1, 3)
+    valid = patch[valid_sensor_points(patch)]
+    if len(valid) == 0:
+        return None
+
+    mean_point = np.mean(valid, axis=0)
+    return Point3D(x=float(mean_point[0]), y=float(mean_point[1]), z=float(mean_point[2]))
 
 
 @app.get("/api/pcd-files")
@@ -188,13 +306,61 @@ def get_camera_stream_frame(
     finally:
         camera_stream_service.release_snapshot(snapshot)
     request_ms = (perf_counter() - request_started) * 1000
-    logger.info(
+    response_logger = logger.info if snapshot.sequence == 1 or snapshot.sequence % 30 == 0 else logger.debug
+    response_logger(
         "Stream response ready %s | sequence=%s total=%.1fms",
         snapshot.cloud.filename,
         snapshot.sequence,
         request_ms,
     )
     return frame
+
+
+@app.get("/api/camera/stream/fingertips", response_model=FingertipFrame)
+def get_camera_stream_fingertips(stride: int = Query(default=4, ge=1, le=12)) -> FingertipFrame:
+    request_started = perf_counter()
+    snapshot = camera_stream_service.acquire_latest()
+    status = camera_stream_service.status()
+    if snapshot is None:
+        raise HTTPException(status_code=404, detail=status["error"] or "No streamed frame available yet.")
+    try:
+        detect_started = perf_counter()
+        fingertips = pose_estimator.detect_fingertips(
+            snapshot.cloud.rgb_image,
+            snapshot.cloud.xyz_map,
+            plane_calibration_service.height_for_point,
+        )
+        detect_ms = (perf_counter() - detect_started) * 1000
+        sample_started = perf_counter()
+        positions, colors = sample_point_cloud(snapshot.cloud.xyz_map, snapshot.cloud.rgb_image, stride)
+        sample_ms = (perf_counter() - sample_started) * 1000
+        encode_started = perf_counter()
+        rgb_image_b64 = encode_rgb_image(snapshot.cloud.rgb_image)
+        debug_image_b64 = encode_rgb_image(render_fingertip_overlay(snapshot.cloud.rgb_image, fingertips))
+        encode_ms = (perf_counter() - encode_started) * 1000
+        pipeline_logger = logger.info if snapshot.sequence == 1 or snapshot.sequence % 30 == 0 else logger.debug
+        pipeline_logger(
+            "Fingertip pipeline %s | sequence=%s detect=%.1fms sample=%.1fms encode=%.1fms total=%.1fms",
+            snapshot.cloud.filename,
+            snapshot.sequence,
+            detect_ms,
+            sample_ms,
+            encode_ms,
+            (perf_counter() - request_started) * 1000,
+        )
+        return FingertipFrame(
+            filename=snapshot.cloud.filename,
+            width=snapshot.cloud.width,
+            height=snapshot.cloud.height,
+            scale_applied=snapshot.cloud.scale_applied,
+            rgb_image_b64=rgb_image_b64,
+            debug_image_b64=debug_image_b64,
+            point_cloud=PointCloudPayload(positions=positions, colors=colors),
+            fingertips=fingertips,
+            plane=plane_calibration_service.status(),
+        )
+    finally:
+        camera_stream_service.release_snapshot(snapshot)
 
 
 @app.post("/api/filter/reset")

@@ -70,3 +70,44 @@ export type CameraStreamStatus = {
   sequence: number | null;
   last_frame_at: string | null;
 };
+
+export type CameraSettings = {
+  device_ip: string | null;
+  locked: boolean;
+};
+
+export type PlaneEquation = {
+  a: number;
+  b: number;
+  c: number;
+  d: number;
+};
+
+export type PlaneCalibrationStatus = {
+  calibrated: boolean;
+  equation: PlaneEquation | null;
+  points: Point3D[];
+};
+
+export type FingertipPoint = {
+  hand: "Left" | "Right";
+  name: string;
+  pixel: PixelCoord;
+  point: Point3D | null;
+  height: number | null;
+};
+
+export type FingertipFrame = {
+  filename: string;
+  width: number;
+  height: number;
+  scale_applied: number;
+  rgb_image_b64: string;
+  debug_image_b64: string;
+  point_cloud: {
+    positions: number[][];
+    colors: number[][];
+  };
+  fingertips: FingertipPoint[];
+  plane: PlaneCalibrationStatus;
+};

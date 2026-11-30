@@ -14,6 +14,7 @@ from .pcd_service import OrganizedCloud, create_organized_cloud
 from .settings import AppSettings
 
 logger = logging.getLogger(__name__)
+STREAM_FIFO_SIZE = 3
 
 
 @dataclass
@@ -47,7 +48,7 @@ class CameraStreamService:
         self._device_name: str | None = None
         self._latest: CameraStreamSnapshot | None = None
         self._sequence = 0
-        self._snapshot_buffer: deque[CameraStreamSnapshot] = deque()
+        self._snapshot_buffer: deque[CameraStreamSnapshot] = deque(maxlen=STREAM_FIFO_SIZE)
         self._leased_sequences: dict[int, int] = {}
 
     def start(self) -> dict[str, object]:
@@ -56,6 +57,9 @@ class CameraStreamService:
                 pass
             else:
                 self._stop_event.clear()
+                self._latest = None
+                self._snapshot_buffer.clear()
+                self._leased_sequences.clear()
                 self._state = "starting"
                 self._error = None
                 logger.info("Starting camera stream")
@@ -76,6 +80,9 @@ class CameraStreamService:
         if should_wait:
             thread.join(timeout=0.2)
         with self._lock:
+            self._latest = None
+            self._snapshot_buffer.clear()
+            self._leased_sequences.clear()
             if should_wait and thread is not None and thread.is_alive():
                 logger.warning("Camera stream abort is pending; worker thread is still alive")
                 self._error = self._error or "Abort requested; waiting for the current SDK call to return."
@@ -88,24 +95,25 @@ class CameraStreamService:
 
     def status(self) -> dict[str, object]:
         with self._lock:
+            running = self._state in {
+                "starting",
+                "device_opened",
+                "configuring_stream",
+                "allocating_buffers",
+                "waiting_first_frame",
+                "running",
+                "stopping",
+            }
+            latest = self._latest if running else None
             return {
-                "running": self._state
-                in {
-                    "starting",
-                    "device_opened",
-                    "configuring_stream",
-                    "allocating_buffers",
-                    "waiting_first_frame",
-                    "running",
-                    "stopping",
-                },
+                "running": running,
                 "connected": self._connected,
                 "state": self._state,
                 "error": self._error,
                 "device_name": self._device_name,
-                "latest_filename": self._latest.cloud.filename if self._latest else None,
-                "sequence": self._latest.sequence if self._latest else None,
-                "last_frame_at": self._latest.captured_at if self._latest else None,
+                "latest_filename": latest.cloud.filename if latest else None,
+                "sequence": latest.sequence if latest else None,
+                "last_frame_at": latest.captured_at if latest else None,
             }
 
     def acquire_latest(self) -> CameraStreamSnapshot | None:
@@ -130,6 +138,9 @@ class CameraStreamService:
             self._state = "disconnected"
             self._error = "Camera connection lost."
             self._connected = False
+            self._latest = None
+            self._snapshot_buffer.clear()
+            self._leased_sequences.clear()
             self._stop_event.set()
         logger.error("Camera connection lost")
 
@@ -174,8 +185,9 @@ class CameraStreamService:
             logger.info("Data stream 0 acquired")
             with self._lock:
                 self._state = "allocating_buffers"
-            logger.info("Allocating %s stream buffers", max(self.settings.dmv_stream_buffer_count, 2))
-            for _ in range(max(self.settings.dmv_stream_buffer_count, 2)):
+            stream_buffer_count = STREAM_FIFO_SIZE
+            logger.info("Allocating %s stream buffers", stream_buffer_count)
+            for _ in range(stream_buffer_count):
                 buffer = DmvSDK.DcDataStreamAllocAndAnnounceBuffer(data_stream)
                 DmvSDK.DcDataStreamQueueBuffer(data_stream, buffer)
                 buffers.append(buffer)
@@ -240,7 +252,8 @@ class CameraStreamService:
                         self._latest = snapshot
                         self._state = "running"
                         self._error = None
-                    logger.info(
+                    frame_logger = logger.info if snapshot.sequence == 1 or snapshot.sequence % 30 == 0 else logger.debug
+                    frame_logger(
                         "Stream frame ready: %s | wait=%.1fms extract=%.1fms align=%.1fms pack=%.1fms total=%.1fms",
                         snapshot.cloud.filename,
                         wait_ms,
@@ -291,6 +304,9 @@ class CameraStreamService:
             with self._lock:
                 self._connected = False
                 self._thread = None
+                self._latest = None
+                self._snapshot_buffer.clear()
+                self._leased_sequences.clear()
                 if self._state == "stopping":
                     self._state = "stopped"
 
@@ -370,12 +386,21 @@ class CameraStreamService:
             captured_at=now.isoformat(timespec="seconds"),
         )
         with self._lock:
+            if len(self._snapshot_buffer) == self._snapshot_buffer.maxlen:
+                stale_snapshot = self._snapshot_buffer[0]
+                logger.debug("FIFO dropped stale snapshot: %s", stale_snapshot.cloud.filename)
             self._snapshot_buffer.append(snapshot)
-            while len(self._snapshot_buffer) > 2:
-                stale_snapshot = self._snapshot_buffer.popleft()
-                logger.info("Dropped stale snapshot: %s", stale_snapshot.cloud.filename)
+            self._prune_leases_locked()
 
         return snapshot
+
+    def _prune_leases_locked(self) -> None:
+        live_sequences = {snapshot.sequence for snapshot in self._snapshot_buffer}
+        if self._latest is not None:
+            live_sequences.add(self._latest.sequence)
+        for sequence in list(self._leased_sequences):
+            if sequence not in live_sequences:
+                self._leased_sequences.pop(sequence, None)
 
     def _get_align_target(self, DmvSDK) -> int:
         return (
